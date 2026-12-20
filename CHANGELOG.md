@@ -4,7 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [2.5.2] - 2026-01-05
+## [2.5.3] - 2026-12-19
+### Fixed
+- Auto-start on browser startup now waits for a browser window with tabs instead of silently stopping when the browser starts before any window opens.
+- Auto-start no longer gets stuck when a window opens before its tabs are attached (slow logins); it re-checks every second for up to 30 seconds and whenever a window or tab is created.
+- Cycling no longer stops after a restart when a specific window was selected; window IDs from the previous session now fall back to the last focused window.
+- Cycling resumes if the background service worker is restarted, and retries instead of stopping when no tabs are available yet.
+- Saved default cycle interval is used on startup instead of the initial default of 15 seconds.
+
+## [2.5.2] - 2026-11-11
 ### Added
 - Feedback form.
 

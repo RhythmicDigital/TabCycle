@@ -39,31 +39,64 @@ function updateInterval(newInterval) {
     chrome.storage.local.set({ intervalSeconds }); // Save to storage
 }
 
+// Resolve which window to cycle. Window IDs are only valid for one browser
+// session, so a saved ID from before a restart falls back to the last
+// focused normal window instead of matching nothing.
+async function resolveTargetWindowId(targetWindowId) {
+    if (targetWindowId && targetWindowId !== "active") {
+        try {
+            const win = await chrome.windows.get(parseInt(targetWindowId));
+            if (win) return win.id;
+        } catch (e) {
+            console.warn(`Saved window ${targetWindowId} no longer exists; using last focused window.`);
+            chrome.storage.local.set({ targetWindowId: "active" });
+        }
+    }
+    try {
+        // In a service worker "currentWindow" is unreliable; ask for a real browser window.
+        const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+        return win ? win.id : null;
+    } catch (e) {
+        return null; // No browser window open yet
+    }
+}
+
+// Retry instead of stopping when there is nothing to cycle yet
+// (e.g. the browser is still opening its first window).
+function scheduleRetry(seconds) {
+    if (timeoutId) clearTimeout(timeoutId);
+    timeoutId = setTimeout(() => cycleTabs(), Math.max(1, seconds) * 1000);
+}
+
 // Function to cycle through tabs
 async function cycleTabs() {
-    const result = await chrome.storage.local.get(["targetWindowId", "skipPinnedTabs"]);
-    let query = {};
+    if (!isCycling) return;
 
-    // Use specific window if chosen
-    if (result.targetWindowId && result.targetWindowId !== "active") {
-        query.windowId = parseInt(result.targetWindowId);
-    } else {
-        query.currentWindow = true;
+    const result = await chrome.storage.local.get(["targetWindowId", "skipPinnedTabs", "intervalSeconds"]);
+    // Read the saved default each time: a freshly woken worker may not have loaded it yet.
+    if (typeof result.intervalSeconds === "number") intervalSeconds = result.intervalSeconds;
+
+    let tabs = [];
+    try {
+        const windowId = await resolveTargetWindowId(result.targetWindowId);
+        if (windowId !== null) {
+            tabs = await chrome.tabs.query({ windowId });
+        }
+    } catch (e) {
+        console.warn("cycleTabs: could not query tabs, will retry.", e);
     }
 
-    let tabs = await chrome.tabs.query(query);
-    
     // Filter out pinned tabs if the setting is enabled
     if (result.skipPinnedTabs) {
         tabs = tabs.filter(tab => !tab.pinned);
     }
-    
-    // If no tabs remain after filtering, stop cycling
+
+    // Nothing to cycle right now: keep cycling on and try again shortly
     if (tabs.length === 0) {
-        stopCycling();
+        scheduleRetry(Math.min(intervalSeconds, 5));
         return;
     }
-    
+
     const activeTab = tabs.find(tab => tab.active);
     
     // If active tab was filtered out, use the first tab
@@ -115,8 +148,10 @@ function startCycling() {
         chrome.storage.local.get("tabIntervals", (res) => {
             tabIntervals = res.tabIntervals || {};
             
-            console.log(`Started cycling every ${tabIntervals} seconds.`);
+            console.log(`Started cycling every ${intervalSeconds} seconds.`);
             isCycling = true;
+            chrome.storage.session.set({ cyclingActive: true });
+            chrome.storage.local.set({ isCycling: true });
             cycleTabs();
             chrome.action.setIcon({   path: {
                 16: "assets/icons/pause16.png",
@@ -140,6 +175,8 @@ function stopCycling() {
         badgeIntervalId = null;
     }
     isCycling = false;
+    chrome.storage.session.set({ cyclingActive: false });
+    chrome.storage.local.set({ isCycling: false });
 
     chrome.action.setIcon({   path: {
         16: "assets/icons/play16.png",
@@ -394,13 +431,90 @@ function setupAlarms() {
     });
 }
 
-chrome.runtime.onInstalled.addListener(setupAlarms);
+// ---- Auto-start on browser startup ----
+const STARTUP_SETTLE_MS = 3000; // let startup URLs finish opening
+let autoStartScheduled = false;
+
+async function requestAutoStart() {
+    const { autoStartOnStartup } = await chrome.storage.local.get("autoStartOnStartup");
+    if (!autoStartOnStartup) return;
+    // Window IDs from the previous session are meaningless now.
+    await chrome.storage.local.set({ targetWindowId: "active", isCycling: false });
+    await chrome.storage.session.set({ pendingAutoStart: true });
+    tryPendingAutoStart();
+}
+
+async function tryPendingAutoStart() {
+    const { pendingAutoStart } = await chrome.storage.session.get("pendingAutoStart");
+    if (!pendingAutoStart || isCycling) return;
+
+    const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
+    if (!windows.some(w => w.tabs && w.tabs.length > 0)) {
+        // No tabs yet (slow login, window still empty): check again shortly.
+        // Window and tab events below also re-trigger this check.
+        scheduleStartupPoll();
+        return;
+    }
+
+    if (startupPollTimer) {
+        clearTimeout(startupPollTimer);
+        startupPollTimer = null;
+    }
+    startupPollCount = 0;
+
+    if (autoStartScheduled) return;
+    autoStartScheduled = true;
+    await chrome.storage.session.set({ pendingAutoStart: false });
+    setTimeout(() => {
+        autoStartScheduled = false;
+        if (!isCycling) startCycling();
+    }, STARTUP_SETTLE_MS);
+}
+
+// Re-check every second for up to 30 seconds while waiting for tabs.
+const STARTUP_POLL_MS = 1000;
+const STARTUP_POLL_MAX = 30;
+let startupPollTimer = null;
+let startupPollCount = 0;
+
+function scheduleStartupPoll() {
+    if (startupPollTimer || startupPollCount >= STARTUP_POLL_MAX) return;
+    startupPollCount++;
+    startupPollTimer = setTimeout(() => {
+        startupPollTimer = null;
+        tryPendingAutoStart();
+    }, STARTUP_POLL_MS);
+}
+
+// A window or tab appearing restarts the check (and the 30-second budget).
+function onWindowOrTabCreated() {
+    if (isCycling) return;
+    startupPollCount = 0;
+    tryPendingAutoStart();
+}
+
+chrome.windows.onCreated.addListener(onWindowOrTabCreated);
+chrome.tabs.onCreated.addListener(onWindowOrTabCreated);
+
+chrome.runtime.onInstalled.addListener((details) => {
+    setupAlarms();
+    // A pending extension update is often applied as the browser launches.
+    if (details.reason === chrome.runtime.OnInstalledReason.UPDATE) {
+        requestAutoStart();
+    }
+});
 chrome.runtime.onStartup.addListener(() => {
     setupAlarms();
+    requestAutoStart();
+});
 
-    chrome.storage.local.get("autoStartOnStartup", (res) => {
-        if (res.autoStartOnStartup) { startCycling();}
-    })
+// If the service worker was shut down while cycling, pick up where it left off.
+chrome.storage.session.get(["cyclingActive", "pendingAutoStart"], (res) => {
+    if (res.cyclingActive && !isCycling) {
+        startCycling();
+    } else if (res.pendingAutoStart) {
+        tryPendingAutoStart();
+    }
 });
     
 chrome.alarms.onAlarm.addListener((alarm) => {
