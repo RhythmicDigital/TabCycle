@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [2.5.3] - 2026-12-04
+## [2.5.3] - 2026-12-19
 ### Fixed
 - Auto-start on browser startup now waits for a browser window with tabs instead of silently stopping when the browser starts before any window opens.
 - Cycling no longer stops after a restart when a specific window was selected; window IDs from the previous session now fall back to the last focused window.
