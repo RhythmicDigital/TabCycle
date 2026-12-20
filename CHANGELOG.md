@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Cycling resumes if the background service worker is restarted, and retries instead of stopping when no tabs are available yet.
 - Saved default cycle interval is used on startup instead of the initial default of 15 seconds.
 
-## [2.5.2] - 2026-01-05
+## [2.5.2] - 2026-11-11
 ### Added
 - Feedback form.
 
