@@ -431,7 +431,7 @@ function setupAlarms() {
     });
 }
 
-// Auto-start on browser startup
+// ---- Auto-start on browser startup ----
 const STARTUP_SETTLE_MS = 3000; // let startup URLs finish opening
 let autoStartScheduled = false;
 
@@ -449,7 +449,18 @@ async function tryPendingAutoStart() {
     if (!pendingAutoStart || isCycling) return;
 
     const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
-    if (!windows.some(w => w.tabs && w.tabs.length > 0)) return; // wait for windows.onCreated
+    if (!windows.some(w => w.tabs && w.tabs.length > 0)) {
+        // No tabs yet (slow login, window still empty): check again shortly.
+        // Window and tab events below also re-trigger this check.
+        scheduleStartupPoll();
+        return;
+    }
+
+    if (startupPollTimer) {
+        clearTimeout(startupPollTimer);
+        startupPollTimer = null;
+    }
+    startupPollCount = 0;
 
     if (autoStartScheduled) return;
     autoStartScheduled = true;
@@ -460,10 +471,30 @@ async function tryPendingAutoStart() {
     }, STARTUP_SETTLE_MS);
 }
 
-chrome.windows.onCreated.addListener(() => {
-    // A new window may still be empty; give it a moment to get its tabs.
-    setTimeout(tryPendingAutoStart, 1000);
-});
+// Re-check every second for up to 30 seconds while waiting for tabs.
+const STARTUP_POLL_MS = 1000;
+const STARTUP_POLL_MAX = 30;
+let startupPollTimer = null;
+let startupPollCount = 0;
+
+function scheduleStartupPoll() {
+    if (startupPollTimer || startupPollCount >= STARTUP_POLL_MAX) return;
+    startupPollCount++;
+    startupPollTimer = setTimeout(() => {
+        startupPollTimer = null;
+        tryPendingAutoStart();
+    }, STARTUP_POLL_MS);
+}
+
+// A window or tab appearing restarts the check (and the 30-second budget).
+function onWindowOrTabCreated() {
+    if (isCycling) return;
+    startupPollCount = 0;
+    tryPendingAutoStart();
+}
+
+chrome.windows.onCreated.addListener(onWindowOrTabCreated);
+chrome.tabs.onCreated.addListener(onWindowOrTabCreated);
 
 chrome.runtime.onInstalled.addListener((details) => {
     setupAlarms();
