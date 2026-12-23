@@ -1,4 +1,6 @@
 // Tab Cycling
+importScripts("intervals.js"); // per-tab interval helpers (same folder)
+
 let intervalId = null;
 let timeoutId = null;
 let intervalSeconds = 15; // Default value
@@ -7,7 +9,6 @@ let cyclingPaused = false;
 let badgeIntervalId = null;
 let badgeCountdown = 0;
 let cycleStartTime = null;
-let tabIntervals = {}; // To store the interval for each tab
 let targetWindowId = "active"; // default
  
 chrome.storage.local.get(["selectedWindowId"], (res) => {
@@ -102,8 +103,10 @@ async function cycleTabs() {
     // If active tab was filtered out, use the first tab
     const currentTab = activeTab || tabs[0];
 
-    // Ensure that we're staying on the active tab for the full interval
-    const interval = tabIntervals[currentTab.id]?.value ?? intervalSeconds;
+    // Stay on the active tab for its full interval:
+    // scheduled-tab override (this session) -> custom interval for its URL -> default
+    const { urlIntervals, sessionIntervals } = await getIntervalMaps();
+    const interval = resolveTabInterval(currentTab, sessionIntervals, urlIntervals, intervalSeconds);
     const currentTabIndex = tabs.findIndex(tab => tab.id === currentTab.id);
     const nextTabIndex = (currentTabIndex + 1) % tabs.length;
     const nextTab = tabs[nextTabIndex];
@@ -131,11 +134,6 @@ async function cycleTabs() {
 }
 
 
-// Set per-tab cycle interval
-function setTabInterval(tabId, interval) {
-    tabIntervals[tabId] = interval; // Save the interval for this specific tab
-}
-
 function setIntervalId(handler, interval) {
     if (intervalId) {
         clearInterval(intervalId);
@@ -144,24 +142,19 @@ function setIntervalId(handler, interval) {
 }
 
 function startCycling() {
-    if (!isCycling) {
-        chrome.storage.local.get("tabIntervals", (res) => {
-            tabIntervals = res.tabIntervals || {};
-            
-            console.log(`Started cycling every ${intervalSeconds} seconds.`);
-            isCycling = true;
-            chrome.storage.session.set({ cyclingActive: true });
-            chrome.storage.local.set({ isCycling: true });
-            cycleTabs();
-            chrome.action.setIcon({   path: {
-                16: "assets/icons/pause16.png",
-                48: "assets/icons/pause48.png",
-                128: "assets/icons/pause128.png"
-            } });
+    if (isCycling) return;
+    console.log(`Started cycling every ${intervalSeconds} seconds.`);
+    isCycling = true;
+    chrome.storage.session.set({ cyclingActive: true });
+    chrome.storage.local.set({ isCycling: true });
+    cycleTabs();
+    chrome.action.setIcon({   path: {
+        16: "assets/icons/pause16.png",
+        48: "assets/icons/pause48.png",
+        128: "assets/icons/pause128.png"
+    } });
 
-            startBadgeTimer();
-        });
-    }
+    startBadgeTimer();
 }
 
 function stopCycling() {
@@ -217,8 +210,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ success: true });
     } else if (message.action === "setInterval") {
         updateInterval(message.value);
-        const { tabId, interval } = message;
-        setTabInterval(tabId, interval); // Set the interval for the specific tab
         if (isCycling) {
             stopCycling();
             startCycling();
@@ -340,17 +331,7 @@ function scheduleTabs(alarm) {
                 }
             } else {
                 if (entry.cycleInterval && entry.cycleInterval > 0) {
-                    chrome.storage.local.get("tabIntervals", (res) => {
-                        const updatedIntervals = res.tabIntervals || {};
-                        if (entry.cycleInterval && entry.cycleInterval > 0) {
-                            updatedIntervals[tab.id] = {
-                              value: entry.cycleInterval,
-                              manual: false
-                            };
-                            tabIntervals[tab.id] = updatedIntervals[tab.id];
-                            chrome.storage.local.set({ tabIntervals: updatedIntervals });
-                          }
-                        
+                    applyScheduledInterval(tab.id, entry.cycleInterval).then(() => {
                         if (isCycling) {
                             stopCycling();
                             startCycling();
@@ -498,13 +479,20 @@ chrome.tabs.onCreated.addListener(onWindowOrTabCreated);
 
 chrome.runtime.onInstalled.addListener((details) => {
     setupAlarms();
+    if (details.reason === chrome.runtime.OnInstalledReason.UPDATE) {
+        // If the update was applied as the browser launched, onStartup fires too
+        // and the old tab IDs are meaningless. Wait a moment to find out.
+        setTimeout(() => migrateLegacyTabIntervals(!browserJustStarted), 1000);
+    }
     // A pending extension update is often applied as the browser launches.
     if (details.reason === chrome.runtime.OnInstalledReason.UPDATE) {
         requestAutoStart();
     }
 });
 chrome.runtime.onStartup.addListener(() => {
+    browserJustStarted = true;
     setupAlarms();
+    migrateLegacyTabIntervals(false);
     requestAutoStart();
 });
 
@@ -590,20 +578,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
                                 }
                             }
                         
-                            // Inject cycleInterval into tabIntervals
+                            // Give this tab the schedule's interval for this session
                             if (entry.cycleInterval && entry.cycleInterval > 0) {
-                                chrome.storage.local.get("tabIntervals", (res) => {
-                                    const updatedIntervals = res.tabIntervals || {};
-                                    updatedIntervals[tab.id] = {
-                                        value: entry.cycleInterval,
-                                        manual: false
-                                    };
-                                    chrome.storage.local.set({ tabIntervals: updatedIntervals }, () => {
-                                        if (isCycling) {
-                                            stopCycling();
-                                            startCycling();
-                                        }
-                                    });
+                                applyScheduledInterval(tab.id, entry.cycleInterval).then(() => {
+                                    if (isCycling) {
+                                        stopCycling();
+                                        startCycling();
+                                    }
                                 });
                             } else {
                                 if (isCycling) {
@@ -643,20 +624,48 @@ chrome.runtime.onMessage.addListener((msg) => {
     }
 });
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message.action === "setTabInterval") {
-        const { tabId, interval } = message;
-        setTabInterval(tabId, interval); // Update the interval for the specific tab
-        sendResponse({ success: true });
+// ---- Per-tab intervals ----
+// Scheduled tabs get their interval for this session only, keyed by tab ID.
+async function applyScheduledInterval(tabId, seconds) {
+    const { tabIntervals = {} } = await chrome.storage.session.get("tabIntervals");
+    tabIntervals[tabId] = { value: seconds, manual: false };
+    await chrome.storage.session.set({ tabIntervals });
+}
 
-        // If cycling is active, restart it with the new intervals
-        if (isCycling) {
-            stopCycling();
-            startCycling();
-        }
+// Drop a closed tab's session interval so it can't be inherited by a reused ID.
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+    const { tabIntervals = {} } = await chrome.storage.session.get("tabIntervals");
+    if (tabIntervals[tabId]) {
+        delete tabIntervals[tabId];
+        await chrome.storage.session.set({ tabIntervals });
     }
-    sendResponse({ success: true });
 });
+
+let browserJustStarted = false;
+
+async function migrateLegacyTabIntervals(idsStillValid) {
+    const { tabIntervals: legacy } = await chrome.storage.local.get("tabIntervals");
+    if (!legacy) return;
+    if (idsStillValid) {
+        const { urlIntervals = {} } = await chrome.storage.local.get("urlIntervals");
+        const { tabIntervals: session = {} } = await chrome.storage.session.get("tabIntervals");
+        const openTabs = await chrome.tabs.query({});
+        for (const tab of openTabs) {
+            const entry = legacy[tab.id];
+            if (!entry || !(entry.value > 0)) continue;
+            if (entry.manual) {
+                const key = intervalUrlKey(tab.pendingUrl || tab.url);
+                if (key) urlIntervals[key] = entry.value;
+            } else if (entry.value !== intervalSeconds) {
+                session[tab.id] = { value: entry.value, manual: false }; // from a schedule
+            }
+        }
+        await chrome.storage.local.set({ urlIntervals });
+        await chrome.storage.session.set({ tabIntervals: session });
+    }
+    await chrome.storage.local.remove("tabIntervals");
+    console.log(`Migrated legacy tab intervals (ids valid: ${idsStillValid}).`);
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.action === "refreshAlarms") {

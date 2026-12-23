@@ -26,33 +26,28 @@ function updateToggleButton() {
   }
 }
 
+let saveDefaultTimer = null;
+function saveDefaultInterval(val) {
+  clearTimeout(saveDefaultTimer);
+  saveDefaultTimer = setTimeout(() => {
+    chrome.storage.local.set({ intervalSeconds: val });
+    chrome.runtime.sendMessage({ action: "setInterval", value: val });
+  }, 300);
+}
+
+// Tabs without a custom interval follow the default: update their numbers in place.
+function showDefaultInPlaylist(val) {
+  document.querySelectorAll('.tab-interval-input[data-custom="false"]').forEach((input) => {
+    input.value = val;
+  });
+}
+
 // Update display and store new value when user changes it
 slider.addEventListener("input", () => {
   const val = parseInt(slider.value, 10);
   intervalInput.value = val;
-
-  chrome.storage.local.set({ intervalSeconds: val });
-  chrome.runtime.sendMessage({ action: "setInterval", value: val });
-
-  chrome.windows.getAll({ populate: true }, (windows) => {
-    chrome.storage.local.get("tabIntervals", (res) => {
-      const updated = {};
-      const existing = res.tabIntervals || {};
-  
-      windows.flatMap(win => win.tabs).forEach(tab => {
-        const current = existing[tab.id];
-        if (!current || !current.manual) {
-          updated[tab.id] = { value: val, manual: false };
-        } else {
-          updated[tab.id] = current; // Preserve manually set values
-        }
-      });
-  
-      chrome.storage.local.set({ tabIntervals: updated }, () => {
-        updatePlaylist(updated);
-      });
-    });
-  });
+  showDefaultInPlaylist(val);
+  saveDefaultInterval(val);
 });
 
 document.getElementById("toggle-cycle").addEventListener("click", () => {
@@ -119,28 +114,8 @@ document.addEventListener("DOMContentLoaded", () => {
       // Always update the input value (no clamping)
       intervalInput.value = newInterval;
       
-      chrome.storage.local.set({ intervalSeconds: newInterval });
-      chrome.runtime.sendMessage({ action: "setInterval", value: newInterval });
-  
-      chrome.windows.getAll({ populate: true }, (windows) => {
-        chrome.storage.local.get("tabIntervals", (res) => {
-          const existing = res.tabIntervals || {};
-          const updated = {};
-  
-          windows.flatMap(win => win.tabs).forEach(tab => {
-            const current = existing[tab.id];
-            if (!current || !current.manual) {
-              updated[tab.id] = { value: newInterval, manual: false };
-            } else {
-              updated[tab.id] = current; // Preserve manually set ones
-            }
-          });
-  
-          chrome.storage.local.set({ tabIntervals: updated }, () => {
-            updatePlaylist(updated);
-          });
-        });
-      });
+      showDefaultInPlaylist(newInterval);
+      saveDefaultInterval(newInterval);
     }
   });
 
@@ -300,10 +275,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  chrome.storage.local.get("tabIntervals", (res) => {
-    const tabIntervals = res.tabIntervals || {};
-    updatePlaylist(tabIntervals);
-  });
+  updatePlaylist();
 
   document.getElementById("open-settings").addEventListener("click", () => {
     const mainView = document.getElementById("main-view");
@@ -485,18 +457,27 @@ function updateCollapseToggleVisibility() {
 }
 
 // Update the playlist section
-function updatePlaylist(tabIntervals) {
-  playlistSection.innerHTML = "<div id='playlist-loading'></div>";
+let playlistBuild = 0;
+function updatePlaylist() {
+  // Only show the loading placeholder the first time; afterwards keep the old
+  // list on screen until the new one is ready.
+  if (!playlistSection.hasChildNodes()) {
+    playlistSection.innerHTML = "<div id='playlist-loading'></div>";
+  }
+  const build = ++playlistBuild;
 
-  chrome.windows.getAll({ populate: true }, (windows) => {
+  chrome.windows.getAll({ populate: true }, async (windows) => {
+    // Custom intervals are saved per URL; scheduled tabs have a per-session one
+    const { urlIntervals, sessionIntervals } = await getIntervalMaps();
     chrome.storage.local.get("intervalSeconds", (res) => {
+      if (build !== playlistBuild) return; // a newer rebuild has started
       const defaultInterval = res.intervalSeconds ?? defaultCycleInterval;
-      playlistSection.innerHTML = `
-      <div class="playlist-header">
+      const header = document.createElement("div");
+      header.className = "playlist-header";
+      header.innerHTML = `
         <h3>${chrome.i18n.getMessage("tabsCurrentlyOpen")}</h3>
         <button id="reset-tab-intervals" class="popup-button medium">${chrome.i18n.getMessage("resetAll")}</button>
-      </div>
-    `;
+      `;
 
       const container = document.createElement("div");
       container.className = "playlist-vertical";
@@ -540,18 +521,18 @@ function updatePlaylist(tabIntervals) {
           intervalInput.type = "number";
           intervalInput.min = 1;
           intervalInput.max = 999;
-          const intervalData = tabIntervals[tab.id];
-          intervalInput.value = intervalData?.value || defaultInterval;          intervalInput.dataset.tabId = tab.id;
+          intervalInput.value = resolveTabInterval(tab, sessionIntervals, urlIntervals, defaultInterval);
+          intervalInput.dataset.tabId = tab.id;
+          // "false" = follows the default, so the default slider updates it in place
+          intervalInput.dataset.custom = String(hasCustomInterval(tab, sessionIntervals, urlIntervals));
           intervalInput.className = "tab-interval-input";
 
           intervalInput.addEventListener("change", () => {
             const newVal = parseInt(intervalInput.value, 10);
-            if (!isNaN(newVal)) {
-              chrome.storage.local.get("tabIntervals", (res) => {
-                const updated = res.tabIntervals || {};
-                updated[tab.id] = { value: newVal, manual: true };
-                chrome.storage.local.set({ tabIntervals: updated });
-              });
+            if (!isNaN(newVal) && newVal > 0) {
+              // Saved for this tab's URL, so it applies again after a restart
+              saveCustomInterval(tab, newVal);
+              intervalInput.dataset.custom = "true";
             }
           });
           
@@ -568,25 +549,14 @@ function updatePlaylist(tabIntervals) {
         container.appendChild(windowGroup);
       });
 
-      playlistSection.appendChild(container);
+      playlistSection.replaceChildren(header, container);
 
       document.getElementById("reset-tab-intervals").addEventListener("click", () => {
-        chrome.windows.getAll({ populate: true }, (windows) => {
+        chrome.windows.getAll({ populate: true }, async (windows) => {
           const allTabs = windows.flatMap(win => win.tabs);
-      
-          chrome.storage.local.get(["intervalSeconds", "tabIntervals"], (res) => {
-            const defaultInterval = res.intervalSeconds ?? defaultCycleInterval;
-            const existingIntervals = res.tabIntervals || {};
-            const updatedIntervals = { ...existingIntervals };
-      
-            allTabs.forEach(tab => {
-              updatedIntervals[tab.id] = { value: defaultInterval, manual: false };
-            });
-      
-            chrome.storage.local.set({ tabIntervals: updatedIntervals }, () => {
-              updatePlaylist(updatedIntervals); // Refresh visual
-            });
-          });
+          // Back to the default for every open tab, including scheduled ones
+          await clearCustomIntervals(allTabs);
+          updatePlaylist(); // Refresh visual
         });
       });
     });

@@ -113,9 +113,10 @@ function updateNoTabsMessage() {
 }
 
 function loadTabIntervals() {
-    chrome.tabs.query({}, (tabs) => {
-        chrome.storage.local.get(["tabIntervals", "intervalSeconds"], (res) => {
-            const tabIntervals = res.tabIntervals || {};
+    chrome.tabs.query({}, async (tabs) => {
+        // Custom intervals are saved per URL; scheduled tabs have a per-session one
+        const { urlIntervals, sessionIntervals } = await getIntervalMaps();
+        chrome.storage.local.get("intervalSeconds", (res) => {
             const defaultInterval = res.intervalSeconds || 15; // Default to 15 if not set
 
             tabs.forEach(tab => {
@@ -166,23 +167,15 @@ function loadTabIntervals() {
                 intervalInput.min = "1";
                 intervalInput.placeholder = chrome.i18n.getMessage("secondsUnit");
                 // Use custom interval if exists, otherwise use default interval
-                const customInterval = tabIntervals[tab.id]?.value;
-                intervalInput.value = customInterval !== undefined ? customInterval : defaultInterval;
+                intervalInput.value = resolveTabInterval(tab, sessionIntervals, urlIntervals, defaultInterval);
                 intervalInput.style.width = "80px";
 
-                intervalInput.addEventListener("input", debounce(() => {
-                    chrome.storage.local.get("tabIntervals", (res) => {
-                        const updatedIntervals = res.tabIntervals || {};
-                        const newInterval = parseInt(intervalInput.value);
-                        if (isNaN(newInterval) || newInterval <= 0) {
-                            delete updatedIntervals[tab.id];
-                        } else {
-                            updatedIntervals[tab.id] = { value: newInterval, manual: true };
-                        }
-                        chrome.storage.local.set({ tabIntervals: updatedIntervals }, () => {
-                            showSavedMessage();
-                        });
-                    });
+                intervalInput.addEventListener("input", debounce(async () => {
+                    // Saved for this tab's URL, so it applies again after a restart.
+                    // An empty or invalid value removes the custom interval.
+                    const newInterval = parseInt(intervalInput.value);
+                    await saveCustomInterval(tab, newInterval);
+                    showSavedMessage();
                 }, 500));
 
                 intervalCell.appendChild(intervalInput);
@@ -452,13 +445,6 @@ function createScheduleEntry(data = {
             }
             chrome.storage.local.set({ schedules }, () => {
                 showSavedMessage();
-                
-                // Notify background.js to update cycling behavior
-                chrome.runtime.sendMessage({
-                    action: "setTabInterval",
-                    tabId: tab.id,
-                    interval: { value: newInterval, manual: true }
-                });
             });
         });
     }
