@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.5.4] - 2026-12-23
+### Fixed
+- Saved default cycle interval is used on startup instead of the initial default of 15 seconds.
+- Custom tab intervals are now saved by the tab's URL instead of its tab ID, so they carry over after a browser restart and can no longer end up on the wrong tab. If a dashboard's query string changes, the interval still applies to the same page. Existing custom intervals are converted when the extension updates while the browser is running.
+- Intervals from scheduled tabs now apply for the current browser session only, and are cleared when the tab closes.
+- Changing the default interval no longer writes an entry for every open tab.
+- Fixed an error thrown every time a scheduled tab was saved in the options page.
+
 ## [2.5.3] - 2026-12-19
 ### Fixed
 - Auto-start on browser startup now waits for a browser window with tabs instead of silently stopping when the browser starts before any window opens.
